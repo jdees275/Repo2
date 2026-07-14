@@ -1,0 +1,831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Conjunction Handler</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.min.js"></script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+        
+        /* Custom CSS for a retro, pixelated look */
+        body {
+            background-color: #f7f7f7;
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+            min-height: 100vh;
+            padding-top: 2rem;
+            font-family: 'Press Start 2P', cursive;
+        }
+
+        .game-container {
+            width: 90vw;
+            max-width: 800px;
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.1);
+            border: 4px solid #333;
+            border-radius: 8px;
+            overflow: hidden;
+            background-color: #fff;
+        }
+
+        canvas {
+            display: block;
+            background-color: #0a0a2a; /* Deep Space Blue */
+        }
+
+        #score-display {
+            font-size: 1.2rem;
+            color: #555;
+            padding: 1rem;
+            text-align: right;
+            border-bottom: 2px solid #ddd;
+            display: flex;
+            justify-content: flex-end;
+            gap: 1rem;
+        }
+        #high-score-display {
+            color: #4a0e71;
+        }
+
+        #message-box {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            padding: 1.5rem 3rem;
+            background-color: rgba(255, 255, 255, 0.95);
+            border: 4px solid #333;
+            border-radius: 6px;
+            text-align: center;
+            line-height: 1.5;
+            z-index: 10;
+        }
+
+        #start-button {
+            margin-top: 1rem;
+            padding: 0.5rem 1.5rem;
+            background-color: #5cb85c;
+            color: white;
+            border: 2px solid #3c763d;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 1rem;
+            box-shadow: 0 4px #3c763d;
+            transition: all 0.1s;
+        }
+
+        #start-button:hover {
+            background-color: #449d44;
+        }
+        #start-button:active {
+            background-color: #3c763d;
+            box-shadow: 0 1px #3c763d;
+            transform: translateY(3px);
+        }
+    </style>
+</head>
+<body class="bg-gray-100">
+<audio id="crashSound" src="alert.mp3" preload="auto"></audio>
+
+<audio id="bgMusic" src="tos_red_alert_engineering.mp3" preload="auto" loop></audio>
+
+    <div class="game-container">
+        <div id="score-display" style="display: flex; justify-content: space-between; align-items: center;">
+    <div style="color: #333;">CONJUNCTION HANDLER</div>
+    <div id="current-score-display">Score: <span id="current-score">0</span></div>
+</div>
+
+        <canvas id="gameCanvas" width="800" height="200"></canvas>
+        
+        <div id="message-box">
+            
+            <p class="text-sm text-gray-600">Press **SPACE** to jump.</p>
+            <p class="text-sm text-gray-600 mt-2">Avoid orbital debris!</p>
+            <button id="start-button">START GAME</button>
+        </div>
+    </div>
+
+    <script type="module">
+        // Import Firebase modules
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        // ADDED setLogLevel to imports for debugging
+        import { getFirestore, doc, setDoc, onSnapshot, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- Global Variables (Canvas and Game State) ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const scoreDisplay = document.getElementById('current-score');
+        const highScoreDisplay = document.getElementById('high-score');
+        const messageBox = document.getElementById('message-box');
+        const startButton = document.getElementById('start-button');
+        
+        // Game constants
+        const GRAVITY = 0.6;
+        const GROUND_Y = canvas.height - 20;
+        const PLAYER_SIZE = 25; 
+        const JUMP_VELOCITY = -12;
+        const INITIAL_SPEED = 11;
+        const MAX_SPEED = 23;
+        
+        let game = {
+            isRunning: false,
+            score: 0,
+            speed: INITIAL_SPEED,
+            lastTime: 0,
+            obstacleTimer: 0,
+            frame: 0
+        };
+
+        let player = {
+            x: 50,
+            y: GROUND_Y - PLAYER_SIZE,
+            vy: 0,
+            size: PLAYER_SIZE, 
+            isJumping: false,
+            color: '#a0a0a0' // Updated to silver-grey
+        };
+
+        let obstacles = [];
+        let stars = [];
+        let thrusterTimer = 0;
+        let earth = {
+            x: -200, 
+            y: 300, 
+            radius: 400,
+            speed: 0.2 
+        };
+
+        // --- Firebase and High Score State ---
+        let db = null;
+        let auth = null;
+        let userId = null;
+        let globalHighScore = 0;
+        let isAuthReady = false;
+        const HIGH_SCORE_DOC_ID = 'handler_high_score';
+
+        // --- Sound State (Tone.js) ---
+        let jumpSynth;
+        let hitSynth;
+        let fireballSynth; 
+
+        // --- Utility Functions ---
+
+        function initAudio() {
+            // Jump: Jet Engine Thrust - Using NoiseSynth for the air/thrust sound
+            jumpSynth = new Tone.NoiseSynth({
+                noise: { type: "white" }, // White noise for the whoosh
+                envelope: {
+                    attack: 0.01, // Quick attack
+                    decay: 0.3,   // Short decay for the "lift"
+                    sustain: 0.2,
+                    release: 0.2
+                },
+                volume: -10 // Keep volume reasonable
+            }).toDestination();
+
+            // Hit: Explosion - Use Pink Noise for a deep, booming blast sound
+            hitSynth = new Tone.NoiseSynth({
+                noise: { type: "pink" }, // Pink noise for a deeper, rumbly sound
+                envelope: { 
+                    attack: 0.01, 
+                    decay: 0.6,    // Longer decay for sustained boom
+                    sustain: 0.0, 
+                    release: 0.6 
+                },
+                volume: -5 // Slightly louder and more impactful
+            }).toDestination();
+            
+            // Fireball: High-pitched "Zing" or "Whoosh"
+            fireballSynth = new Tone.FMSynth({ // Using FM for a metallic/swoosh sound
+                harmonicity: 3.0,
+                modulationIndex: 10,
+                envelope: {
+                    attack: 0.01,
+                    decay: 0.05, // Very short decay
+                    sustain: 0.0,
+                    release: 0.1
+                },
+                modulation: { type: "square" }, // Square wave for a sharper sound
+                volume: -15
+            }).toDestination();
+        }
+
+        // --- Firebase/Firestore Logic ---
+        async function initFirebase() {
+            try {
+                const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+                const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+
+                if (Object.keys(firebaseConfig).length === 0) {
+                    console.warn("Firebase config not found. High score functionality disabled.");
+                    isAuthReady = true; // Mark as ready even if disabled
+                    return;
+                }
+
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                // Enable debug logging for Firebase Firestore
+                setLogLevel('debug'); 
+                auth = getAuth(app);
+                
+                // Sign in
+                if (typeof __initial_auth_token !== 'undefined') {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                
+                onAuthStateChanged(auth, (user) => {
+                    userId = user ? user.uid : 'anonymous';
+                    isAuthReady = true;
+                    console.log(`Authenticated as: ${userId}`);
+                    setupHighScoreListener(appId);
+                });
+
+            } catch (error) {
+                console.error("Firebase initialization failed:", error);
+                isAuthReady = true;
+            }
+        }
+
+        function setupHighScoreListener(appId) {
+            if (!db) return;
+
+            // Listen to public data path for the global high score
+            const docRef = doc(db, `artifacts/${appId}/public/data/high_scores`, HIGH_SCORE_DOC_ID);
+            
+            onSnapshot(docRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    // High score is stored as raw game score (multiplied by 10)
+                    globalHighScore = data.score || 0; 
+                } else {
+                    globalHighScore = 0;
+                }
+                highScoreDisplay.textContent = Math.floor(globalHighScore / 10);
+            }, (error) => {
+                console.error("Error listening to high score:", error);
+            });
+        }
+
+        async function saveHighScore(currentScore) {
+            if (!db || !userId || currentScore <= globalHighScore) return;
+
+            const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+            const docRef = doc(db, `artifacts/${appId}/public/data/high_scores`, HIGH_SCORE_DOC_ID);
+            
+            // Use currentScore directly (already multiplied by 10 in game loop)
+            try {
+                // Only save if the current score is greater than the globally fetched one
+                if (currentScore > globalHighScore) {
+                    await setDoc(docRef, { 
+                        score: currentScore,
+                        userId: userId,
+                        timestamp: new Date()
+                    }, { merge: true });
+                    console.log("New high score saved:", currentScore / 10);
+                }
+            } catch (e) {
+                console.error("Error setting high score:", e);
+            }
+        }
+        
+        // --- Game Drawing Functions ---
+        function drawPlayer() {
+            ctx.fillStyle = player.color;
+            
+            // Main body
+            ctx.fillRect(player.x, player.y + 5, 15, 15); 
+
+            // Solar Panels
+            ctx.fillStyle = '#4a0e71'; 
+            ctx.fillRect(player.x - 15, player.y, 15, 25); 
+            ctx.fillRect(player.x + 15, player.y, 15, 25); 
+            
+            // Antenna
+            ctx.fillStyle = '#686868'; 
+            ctx.fillRect(player.x + 7, player.y - 10, 2, 15);
+            ctx.fillRect(player.x + 5, player.y - 12, 6, 2); 
+        }
+
+        function initStars() {
+            stars = [];
+            for (let i = 0; i < 50; i++) {
+                stars.push({
+                    x: Math.random() * canvas.width,
+                    y: Math.random() * (GROUND_Y - 10),
+                    size: Math.random() * 2,
+                    color: 'white'
+                });
+            }
+        }
+        
+        function drawStars() {
+            ctx.fillStyle = 'white';
+            stars.forEach(star => {
+                ctx.fillRect(star.x, star.y, star.size, star.size);
+            });
+        }
+
+        function drawThruster() {
+    if (thrusterTimer <= 0) return;
+    thrusterTimer--;
+
+    const alpha = thrusterTimer / 30;
+    const coneX = player.x + 7; // centered under satellite body
+    const coneY = player.y + 20; // bottom of satellite body
+    const coneHeight = 18 + Math.random() * 6; // flickering length
+    const coneWidth = 8;
+
+    // Outer blue flame
+    ctx.globalAlpha = alpha * 0.6;
+    ctx.fillStyle = '#0044ff';
+    ctx.beginPath();
+    ctx.moveTo(coneX - coneWidth, coneY);
+    ctx.lineTo(coneX + coneWidth, coneY);
+    ctx.lineTo(coneX, coneY + coneHeight);
+    ctx.closePath();
+    ctx.fill();
+
+    // Inner bright core
+    ctx.globalAlpha = alpha * 0.9;
+    ctx.fillStyle = '#00ccff';
+    ctx.beginPath();
+    ctx.moveTo(coneX - coneWidth / 2, coneY);
+    ctx.lineTo(coneX + coneWidth / 2, coneY);
+    ctx.lineTo(coneX, coneY + coneHeight * 0.6);
+    ctx.closePath();
+    ctx.fill();
+
+    // White hot center
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(coneX - coneWidth / 4, coneY);
+    ctx.lineTo(coneX + coneWidth / 4, coneY);
+    ctx.lineTo(coneX, coneY + coneHeight * 0.3);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.globalAlpha = 1.0;
+}
+
+        function drawEarth() {
+            // Update Earth position (very slow parallax effect)
+            if (game.isRunning) {
+                earth.x += earth.speed;
+                // Reset Earth when it moves far off the right side
+                if (earth.x > canvas.width + earth.radius) {
+                    earth.x = -earth.radius - 200 - Math.random() * canvas.width * 2;
+                }
+            }
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(earth.x, earth.y, earth.radius, 0, Math.PI * 2);
+            ctx.clip(); 
+            
+            // Draw Blue Water
+            ctx.fillStyle = '#3b82f6'; 
+            ctx.fillRect(earth.x - earth.radius, earth.y - earth.radius, earth.radius * 2, earth.radius * 2);
+            
+            // Draw Green Landmass (simple cloud-like shapes)
+            ctx.fillStyle = '#10b981'; 
+            ctx.fillRect(earth.x - 200, earth.y - 100, 150, 70);
+            ctx.fillRect(earth.x + 50, earth.y + 80, 120, 60);
+            ctx.fillRect(earth.x - 100, earth.y + 150, 100, 50);
+
+            ctx.restore(); 
+        }
+
+        function drawGround() {
+            // Physics ground only
+        }
+
+        // --- Game Logic Functions ---
+
+        function updatePlayer() {
+            if (player.isJumping) {
+                player.vy += GRAVITY;
+                player.y += player.vy;
+
+                // Stop jumping when hitting the ground
+                if (player.y >= GROUND_Y - player.size) {
+                    player.y = GROUND_Y - player.size;
+                    player.isJumping = false;
+                    player.vy = 0;
+                }
+            }
+        }
+
+        function jump() {
+            if (!game.isRunning) return;
+            
+            // Start Tone.js context on first interaction
+            if (Tone.context.state !== 'running') {
+                Tone.start();
+            }
+
+            if (!player.isJumping) {
+                player.isJumping = true;
+                player.vy = JUMP_VELOCITY;
+                thrusterTimer = 30; // ~half a second at 60fps
+                // NoiseSynth only needs duration
+                jumpSynth.triggerAttackRelease("0.2"); 
+            }
+        }
+        
+        // Obstacle Creation Function: Astronaut (with limbs and tether), Fireball (with sound), Rocket Ship, and Asteroid
+        function createObstacle() {
+            const obstacleTypes = ['astronaut', 'fireball', 'wrench', 'asteroid']; 
+            // Randomly select one of the four new types
+            const type = obstacleTypes[Math.floor(Math.random() * obstacleTypes.length)];
+            
+            // Base object for all obstacles
+            let obs = {
+                x: canvas.width,
+                color: '#ffffff', // Default color, will be overridden
+                speedModifier: 1.0,
+                width: 0,
+                height: 0,
+                draw: function() {
+                    // Draw function will be defined based on type
+                }
+            };
+
+            switch (type) {
+                case 'astronaut':
+                    obs.width = 20; // Thinner width
+                    obs.height = 40; // Taller height
+                    obs.y = GROUND_Y - obs.height; 
+                    obs.color = '#e0e0e0'; // Light grey suit
+                    // Astronauts are relatively slow, drifting objects
+                    obs.speedModifier = 0.8; 
+                    obs.draw = function() {
+                        // Helmet (Circle)
+                        ctx.fillStyle = this.color;
+                        ctx.beginPath();
+                        // Centered X: this.x + obs.width / 2 (which is 10)
+                        ctx.arc(this.x + 10, this.y + 7, 7, 0, Math.PI * 2); 
+                        ctx.fill();
+                        
+                        // Visor (Rectangle)
+                        ctx.fillStyle = '#4a0e71'; // Purple/Dark visor
+                        ctx.fillRect(this.x + 4, this.y + 5, 12, 5); // Thinner visor
+
+                        // Body (Rectangle)
+                        ctx.fillStyle = this.color;
+                        ctx.fillRect(this.x + 2, this.y + 14, 16, 20); // Thinner body
+
+                        // Arms
+                        ctx.fillStyle = this.color;
+                        // Left Arm (thin)
+                        ctx.fillRect(this.x - 3, this.y + 16, 5, 12);
+                        // Right Arm (thin)
+                        ctx.fillRect(this.x + 18, this.y + 16, 5, 12);
+
+                        // Legs
+                        // Left Leg (thin)
+                        ctx.fillRect(this.x + 4, this.y + 34, 4, 6); 
+                        // Right Leg (thin)
+                        ctx.fillRect(this.x + 12, this.y + 34, 4, 6);
+                        
+                        // Tether (Broken, floating, rope-like on the right side)
+                        ctx.strokeStyle = '#ffffff'; // White color
+                        ctx.lineWidth = 2;           // Thin line
+                        ctx.beginPath();
+                        
+                        // Start near the middle-back of the astronaut's body (right side)
+                        const startX = this.x + 18; // Right edge of the body (x+2 to x+18 width)
+                        const startY = this.y + 25; 
+
+                        // Draw the tether trailing rightward
+                        ctx.moveTo(startX, startY);
+                        
+                        // Draw multiple segments for a rope-like, waving effect
+                        const segmentCount = 5;
+                        const tetherLength = 40;
+                        
+                        for (let i = 1; i <= segmentCount; i++) {
+                            const segmentX = startX + (i / segmentCount) * tetherLength;
+                            // Apply a sine wave based on time (game.frame) for a gentle float/wave effect
+                            const waveHeight = Math.sin((game.frame * 0.1) + i) * 3; 
+                            const segmentY = startY + waveHeight;
+
+                            // Draw the segment slightly offset for the jagged/rope look
+                            ctx.lineTo(segmentX, segmentY);
+                        }
+                        
+                        ctx.stroke();
+                    };
+                    break;
+
+                case 'fireball':
+                    obs.width = 30;
+                    obs.height = 30;
+                    obs.y = GROUND_Y - obs.height; 
+                    obs.color = '#ff4500'; // Orange-Red
+                    // Fireballs are fast!
+                    obs.speedModifier = 1.6; 
+                    
+                    // Fireball Sound Trigger
+                    if (Tone.context.state !== 'running') {
+                        Tone.start();
+                    }
+                    fireballSynth.triggerAttackRelease("C6", "16n"); 
+                    
+                    obs.draw = function() {
+                        // Draw a rough, flickering fireball shape
+                        ctx.fillStyle = this.color;
+                        ctx.beginPath();
+                        ctx.arc(this.x + 15, this.y + 15, 10, 0, Math.PI * 2);
+                        ctx.fill();
+                        
+                        ctx.fillStyle = '#ffa500'; // Orange core
+                        ctx.beginPath();
+                        ctx.arc(this.x + 15, this.y + 15, 6, 0, Math.PI * 2);
+                        ctx.fill();
+                    };
+                    break;
+
+                case 'wrench': // Now the Horizontal Rocket Ship
+                    obs.width = 45; // Wider for horizontal
+                    obs.height = 20; 
+                    obs.y = GROUND_Y - obs.height - 5; // Flies slightly higher off the "ground"
+                    obs.color = '#C0C0C0'; // Bright Yellow/Orange
+                    // Rockets can be fast
+                    obs.speedModifier = 1.3; 
+                    obs.draw = function() {
+                        // Rocket Body (Horizontal Rectangle)
+                        ctx.fillStyle = this.color;
+                        ctx.fillRect(this.x + 5, this.y + 5, 35, 10);
+                        
+                        // Rocket Nose Cone (Triangle, pointing left)
+                        ctx.beginPath();
+                        ctx.moveTo(this.x + 5, this.y + 5);
+                        ctx.lineTo(this.x + 5, this.y + 15);
+                        ctx.lineTo(this.x - 5, this.y + 10); // Nose at x-5
+                        ctx.closePath();
+                        ctx.fill();
+                        
+                        // Rocket Fins (Red, Vertical stabilizers on the back)
+                        ctx.fillStyle = '#e53e3e';
+                        ctx.fillRect(this.x + 35, this.y, 5, 5); // Top Fin
+                        ctx.fillRect(this.x + 35, this.y + 15, 5, 5); // Bottom Fin
+
+                        // Red Star Detail (simple red square in the middle)
+                        ctx.fillStyle = '#ff0000'; // Red
+                        ctx.fillRect(this.x + 15, this.y + 8, 4, 4); // Small square star
+                    };
+                    break;
+                
+                case 'asteroid':
+                    const minSize = 25;
+                    const maxSize = 50;
+                    const size = minSize + Math.floor(Math.random() * (maxSize - minSize)); 
+                    
+                    // Create an irregular shape using random points
+                    const numPoints = 5 + Math.floor(Math.random() * 3); 
+                    const points = [];
+                    for (let i = 0; i < numPoints; i++) {
+                        const angle = (i / numPoints) * Math.PI * 2;
+                        const radiusVariation = size * 0.2 * (Math.random() - 0.5); 
+                        const x = (size / 2) * Math.cos(angle) + radiusVariation;
+                        const y = (size / 2) * Math.sin(angle) + radiusVariation;
+                        points.push({ x: x, y: y });
+                    }
+
+                    obs.width = size;
+                    obs.height = size; 
+                    obs.y = GROUND_Y - size; 
+                    obs.color = '#795548'; // Brown/Stone color
+                    obs.speedModifier = 0.9; // Slow, large obstacle
+                    obs.points = points;
+                    obs.rotation = 0; // Initialize rotation angle
+                    obs.rotationSpeed = 0.05 + Math.random() * 0.05; // Rotation speed (in radians)
+
+                    obs.draw = function() {
+                        // Handle Rotation
+                        ctx.save(); // Save the current state (unrotated)
+                        
+                        // Translate the canvas context to the center of the asteroid
+                        const centerX = this.x + this.width / 2;
+                        const centerY = this.y + this.height / 2;
+                        ctx.translate(centerX, centerY);
+                        
+                        // Rotate by the current angle
+                        ctx.rotate(this.rotation);
+
+                        // Translate back so drawing code is relative to the new origin
+                        ctx.translate(-centerX, -centerY);
+                        
+                        ctx.fillStyle = this.color;
+                        ctx.beginPath();
+                        // Draw the irregular polygon shape (using points relative to the center for rotation)
+                        // Note: Point coordinates are relative to the center (0,0) before translation/rotation.
+                        // Since we translated to the object's center and back, the drawing coordinates need 
+                        // to be offset by the center coordinates relative to the origin of the rotated context.
+                        ctx.moveTo(centerX + this.points[0].x, centerY + this.points[0].y); 
+                        for (let i = 1; i < this.points.length; i++) {
+                            ctx.lineTo(centerX + this.points[i].x, centerY + this.points[i].y);
+                        }
+                        ctx.closePath();
+                        ctx.fill();
+
+                        ctx.restore(); // Restore the canvas context to unrotated state
+                    };
+                    break;
+            }
+            
+            return obs;
+        }
+
+        function generateObstacles() {
+            const minTime = 80;
+            const maxTime = 180;
+            const delay = Math.floor(minTime + (maxTime - minTime) * (1 - (game.speed - INITIAL_SPEED) / (MAX_SPEED - INITIAL_SPEED)));
+            
+            if (game.frame % delay === 0 && game.frame > 0) {
+                obstacles.push(createObstacle());
+                game.frame = 0;
+            }
+        }
+
+        function updateObstacles() {
+            for (let i = 0; i < obstacles.length; i++) {
+                let obs = obstacles[i];
+                
+                // Move obstacle left using speed modifier
+                const actualSpeed = game.speed * (obs.speedModifier || 1.0);
+                obs.x -= actualSpeed;
+                
+                // Update rotation for spinning objects (Asteroid)
+                if (obs.rotation !== undefined) {
+                    obs.rotation += obs.rotationSpeed;
+                }
+                
+                obs.draw();
+
+                if (checkCollision(player, obs)) {
+                    gameOver();
+                    return;
+                }
+            }
+
+            obstacles = obstacles.filter(obs => obs.x + obs.width > 0);
+        }
+
+        // Simple AABB collision detection (checking satellite body against obstacle bounding box)
+        function checkCollision(p, o) {
+            // Satellite main body collision box (15x15, starting at p.x, p.y + 5)
+            const p_collision_x = p.x;
+            const p_collision_y = p.y + 5; 
+            const p_collision_width = 15;
+            const p_collision_height = 15;
+
+            // Obstacle bounding box
+            const o_right = o.x + o.width;
+            const o_bottom = o.y + o.height;
+
+            // Check if horizontal boxes overlap
+            const x_overlap = p_collision_x < o_right && (p_collision_x + p_collision_width) > o.x;
+            
+            // Check if vertical boxes overlap
+            const y_overlap = p_collision_y < o_bottom && (p_collision_y + p_collision_height) > o.y;
+
+            return x_overlap && y_overlap;
+        }
+
+        function gameOver() {
+            game.isRunning = false;
+            
+            // Play hit sound
+            if (Tone.context.state === 'running') {
+                 hitSynth.triggerAttackRelease("8n");
+            }
+            
+const bgMusic = document.getElementById('bgMusic');
+bgMusic.pause();
+bgMusic.currentTime = 0;
+const crashSound = document.getElementById('crashSound');
+    crashSound.currentTime = 0;
+    crashSound.play();
+
+            // Save high score (raw score value, before division by 10)
+            const finalScore = game.score;
+            if (isAuthReady) {
+                saveHighScore(finalScore);
+            }
+            
+            messageBox.innerHTML = `
+                <h2 class="text-2xl mb-4 text-red-600">ANOMALY DETECTED!</h2>
+                <p class="text-sm text-gray-800">Final Conjunction Score: <strong>${Math.floor(finalScore / 10)}</strong></p>
+                
+                <button id="start-button" class="mt-4">RESTART</button>
+            `;
+            messageBox.style.display = 'block';
+            
+            document.getElementById('start-button').onclick = startGame;
+        }
+
+        // --- Main Game Loop ---
+        function gameLoop(timestamp) {
+            if (!game.isRunning) return;
+
+            // Clear the canvas
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Draw Background Elements (Earth and Stars)
+            drawEarth();
+            drawStars();
+
+            // Update state
+            updatePlayer();
+            updateObstacles();
+
+            // Draw foreground elements
+            drawGround(); 
+            drawPlayer();
+            drawThruster();
+
+            // Score and Speed update
+            game.score++;
+            game.frame++;
+            scoreDisplay.textContent = Math.floor(game.score / 10);
+            
+            // Gradually increase speed
+            if (game.score % 200 === 0 && game.speed < MAX_SPEED) {
+                game.speed += 1.0;
+            }
+
+            // Generate new obstacles
+            generateObstacles();
+
+            // Request next frame
+            requestAnimationFrame(gameLoop);
+        }
+
+        // --- Initialization and Event Handlers ---
+        function resetGame() {
+            player.y = GROUND_Y - PLAYER_SIZE;
+            player.vy = 0;
+            player.isJumping = false;
+
+            game.isRunning = false;
+            game.score = 0;
+            game.speed = INITIAL_SPEED;
+            game.frame = 0;
+            obstacles = [];
+            scoreDisplay.textContent = '0';
+        }
+
+        function startGame() {
+    resetGame();
+    game.isRunning = true;
+    messageBox.style.display = 'none';
+    const bgMusic = document.getElementById('bgMusic');
+    bgMusic.currentTime = 0;
+    bgMusic.play();
+    requestAnimationFrame(gameLoop);
+}
+        
+        function resizeCanvas() {
+            const container = canvas.closest('.game-container');
+            canvas.width = container.clientWidth; 
+            initStars();
+        }
+
+        window.onload = () => {
+            console.log("Conjunction Handler script loaded.");
+            initFirebase();
+            initAudio();
+            resizeCanvas();
+            window.addEventListener('resize', resizeCanvas);
+            
+            startButton.onclick = startGame;
+            
+            document.addEventListener('keydown', (e) => {
+                if (e.code === 'Space' || e.key === ' ') {
+                    if (game.isRunning) {
+                         
+                    
+                        jump();
+                    }
+                    e.preventDefault(); 
+                }
+            });
+            
+            canvas.addEventListener('click', () => jump());
+            canvas.addEventListener('touchstart', (e) => {
+                e.preventDefault(); 
+                jump();
+            });
+        };
+
+    </script>
+</body>
+</html>
